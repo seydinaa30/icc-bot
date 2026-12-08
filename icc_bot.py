@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ICC Bot — scanner automatique de la méthode ICC (Indication, Correction, Continuation).
 Données gratuites (Yahoo Finance), règles du guide en code, alertes via ntfy.sh,
-avis IA gratuit optionnel (OpenRouter). Aucun ordre n'est passé : alertes uniquement."""
+avis IA gratuit optionnel (OpenRouter). Ordres démo Alpaca (paper) optionnels sur BTC ; aucun argent réel."""
 import json, os, sys, time, urllib.request, urllib.error
 from datetime import datetime, timezone
 
@@ -15,6 +15,14 @@ MIN_RR = 2.0
 SESSION = (7, 16)            # heures UTC (Londres + ouverture New York) : seule plage rentable au backtest
 NO_ALERT = {"NASDAQ (US100)"}  # affiché sur le tableau de bord mais sans alerte : perdant au backtest
 DRY = "--dry" in sys.argv
+# ── ordres démo Alpaca (PAPER UNIQUEMENT, jamais d'argent réel) ──
+ALPACA_BASE = "https://paper-api.alpaca.markets"   # verrouillé sur le compte fictif
+ALPACA_KEY = os.environ.get("ALPACA_KEY", "")
+ALPACA_SECRET = os.environ.get("ALPACA_SECRET", "")
+ALPACA_ASSETS = {"BTC/USD": "BTC/USD"}   # actif du bot -> symbole Alpaca (achats seulement : pas de vente à découvert en crypto)
+VIRTUAL_CAPITAL = 500.0      # capital de référence pour calculer la taille
+RISK_PCT = 0.05              # 5 % de risque par trade (25 $ sur 500 $)
+MAX_NOTIONAL_PCT = 0.5       # jamais plus de 50 % du cash du compte démo dans un ordre
 
 # ── données ──────────────────────────────────────────────
 def fetch(sym, interval, rng):
@@ -181,6 +189,45 @@ def ai_second_opinion(r):
     except Exception as e:
         return ""
 
+# ── Alpaca paper ─────────────────────────────────────────
+def alpaca(method, path, body=None):
+    if not (ALPACA_KEY and ALPACA_SECRET): return None
+    assert ALPACA_BASE.startswith("https://paper-api.alpaca.markets"), "paper uniquement"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(ALPACA_BASE + path, data, {"APCA-API-KEY-ID": ALPACA_KEY,
+        "APCA-API-SECRET-KEY": ALPACA_SECRET, "Content-Type": "application/json"}, method=method)
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=20))
+    except urllib.error.HTTPError as e:
+        print("Alpaca erreur", e.code, e.read()[:200]); return None
+    except Exception as e:
+        print("Alpaca erreur:", e); return None
+
+def alpaca_open(name, r):
+    """Achat au marché sur le compte démo, taille = risque 5 % de 500 $ / distance du SL."""
+    sym = ALPACA_ASSETS.get(name)
+    if DRY or not sym or r["signal"] != "LONG READY": return None
+    acc = alpaca("GET", "/v2/account")
+    if not acc or not str(acc.get("account_number", "")).startswith("PA"):
+        print("Alpaca : compte non paper ou illisible, aucun ordre"); return None
+    dist = r["entry"] - r["sl"]
+    if dist <= 0: return None
+    qty = (VIRTUAL_CAPITAL * RISK_PCT) / dist
+    qty = min(qty, float(acc.get("cash", 0)) * MAX_NOTIONAL_PCT / r["entry"])
+    qty = round(qty - 0.00005, 4)
+    if qty < 0.0001: return None
+    cid = f"icc-{name[:3]}-{int(time.time())}".replace("/", "")
+    o = alpaca("POST", "/v2/orders", {"symbol": sym, "qty": str(qty), "side": "buy", "type": "market",
+                                       "time_in_force": "gtc", "client_order_id": cid})
+    if o: print("Alpaca ordre démo envoyé :", o.get("id"), qty, sym)
+    return {"qty": qty, "order": (o or {}).get("id")} if o else None
+
+def alpaca_close(name, t):
+    if DRY or not t.get("alpaca"): return
+    sym = ALPACA_ASSETS.get(name)
+    if sym and alpaca("DELETE", "/v2/positions/" + sym.replace("/", "")) is not None:
+        print("Alpaca position démo clôturée :", sym)
+
 # ── notification ─────────────────────────────────────────
 def notify(title, msg, prio="default"):
     print(f"[ALERTE] {title}\n{msg}\n")
@@ -217,7 +264,7 @@ def write_dashboard(rows, trades):
             f"table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #333;padding:6px;text-align:left}}"
             f"</style></head><body><h1>ICC Bot</h1><p>Derni\u00e8re analyse : {now} (la page se rafra\u00eechit toute seule)</p>"
             f"<div class=g>{cards}</div><h2>Trades suivis</h2><table><tr><th>Actif<th>Sens<th>Entr\u00e9e<th>SL<th>TP1<th>TP2<th>TP1 pris</tr>{tr}</table>"
-            f"<p class=d>Alertes uniquement, aucun ordre n'est pass\u00e9. Pas un conseil financier.</p></body></html>")
+            f"<p class=d>Ordres d\u00e9mo (compte fictif Alpaca) sur BTC uniquement. Pas un conseil financier.</p></body></html>")
     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"), "w", encoding="utf-8").write(page)
 
 def main():
@@ -237,16 +284,16 @@ def main():
             p = r["price"]; long = t["dir"] == "LONG"
             hit = lambda lvl, up: (p >= lvl) if up else (p <= lvl)
             if hit(t["sl"], not long) :
-                notify(f"SORTIE {name}", f"Stop loss touché ({fmt(t['sl'])}). Trade clôturé.", "high"); trades.pop(name)
+                notify(f"SORTIE {name}", f"Stop loss touché ({fmt(t['sl'])}). Trade clôturé.", "high"); alpaca_close(name, t); trades.pop(name)
             elif t.get("tp1_done") and hit(t["entry"], not long):
-                notify(f"SORTIE {name}", "Le prix est revenu à l'entrée après TP1 : trade clôturé à zéro (break-even).", "high"); trades.pop(name)
+                notify(f"SORTIE {name}", "Le prix est revenu à l'entrée après TP1 : trade clôturé à zéro (break-even).", "high"); alpaca_close(name, t); trades.pop(name)
             elif hit(t["tp3"], long):
-                notify(f"SORTIE {name}", f"TP3 atteint ({fmt(t['tp3'])}) : objectif final. Clôture tout le trade.", "high"); trades.pop(name)
+                notify(f"SORTIE {name}", f"TP3 atteint ({fmt(t['tp3'])}) : objectif final. Clôture tout le trade.", "high"); alpaca_close(name, t); trades.pop(name)
             elif not t.get("tp1_done") and hit(t["tp1"], long):
                 notify(f"TP1 {name}", f"TP1 atteint ({fmt(t['tp1'])}). Passe le SL à l'entrée ({fmt(t['entry'])}) et laisse courir jusqu'à TP3 ({fmt(t['tp3'])}).")
                 t["tp1_done"] = True
             elif r["signal"] == "INVALIDE" and r.get("choch"):
-                notify(f"SORTIE {name}", "CHoCH contre ta position : sors du marché.", "high"); trades.pop(name)
+                notify(f"SORTIE {name}", "CHoCH contre ta position : sors du marché.", "high"); alpaca_close(name, t); trades.pop(name)
             continue
         # entrées
         h_now = datetime.now(timezone.utc)
@@ -260,6 +307,10 @@ def main():
             notify(f"{r['signal']} {name}", msg, "urgent")
             trades[name] = {"dir": d, "entry": r["entry"], "sl": r["sl"], "tp1": r["tp1"], "tp2": r["tp2"], "tp3": r["tp3"],
                             "t": int(time.time())}
+            ao = alpaca_open(name, r)
+            if ao:
+                trades[name]["alpaca"] = True; trades[name]["qty"] = ao["qty"]
+                notify(f"ORDRE DÉMO {name}", f"Achat démo Alpaca (paper) de {ao['qty']} BTC envoyé. Sorties gérées par le bot.")
     if not DRY: json.dump(state, open(STATE_FILE, "w"), indent=1)
     if not DRY: write_dashboard(rows, trades)
 
