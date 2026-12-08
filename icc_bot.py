@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ICC Bot — scanner automatique de la méthode ICC (Indication, Correction, Continuation).
 Données gratuites (Yahoo Finance), règles du guide en code, alertes via ntfy.sh,
-avis IA gratuit optionnel (OpenRouter). Ordres démo optionnels : Alpaca (BTC, achats) et Bybit démo (BTC et or, achats et ventes) ; aucun argent réel."""
+avis IA gratuit optionnel (OpenRouter). Ordres démo optionnels : Alpaca (BTC, achats) et Binance démo (BTC et or, achats et ventes) ; aucun argent réel."""
 import hashlib, hmac, json, math, os, sys, time, urllib.parse, urllib.request, urllib.error
 from datetime import datetime, timezone
 
@@ -23,12 +23,12 @@ ALPACA_ASSETS = {"BTC/USD": "BTC/USD"}   # actif du bot -> symbole Alpaca (achat
 VIRTUAL_CAPITAL = 500.0      # capital de référence pour calculer la taille
 RISK_PCT = 0.05              # 5 % de risque par trade (25 $ sur 500 $)
 MAX_NOTIONAL_PCT = 0.5       # jamais plus de 50 % du cash du compte démo dans un ordre
-# ── ordres démo Bybit (DEMO UNIQUEMENT, long ET short, jamais d'argent réel) ──
-BYBIT_BASE = "https://api-demo.bybit.com"          # verrouillé sur le compte démo
-BYBIT_KEY = os.environ.get("BYBIT_KEY", "")
-BYBIT_SECRET = os.environ.get("BYBIT_SECRET", "")
-BYBIT_ORDERS = os.environ.get("BYBIT_ORDERS", "") == "1"   # désactivé par défaut : il faut l'activer exprès
-BYBIT_ASSETS = {"BTC/USD": "BTCUSDT", "GOLD (XAUUSD)": "XAUUSDT"}   # actif du bot -> contrat perpétuel Bybit
+# ── ordres démo Binance (DEMO UNIQUEMENT, long ET short, jamais d'argent réel) ──
+BINANCE_BASE = "https://testnet.binancefuture.com"          # verrouillé sur le compte test (argent fictif)
+BINANCE_KEY = os.environ.get("BINANCE_KEY", "")
+BINANCE_SECRET = os.environ.get("BINANCE_SECRET", "")
+BINANCE_ORDERS = os.environ.get("BINANCE_ORDERS", "") == "1"   # désactivé par défaut : il faut l'activer exprès
+BINANCE_ASSETS = {"BTC/USD": "BTCUSDT", "GOLD (XAUUSD)": "XAUUSDT"}   # actif du bot -> contrat perpétuel Binance
 
 # ── données ──────────────────────────────────────────────
 def fetch(sym, interval, rng):
@@ -234,106 +234,116 @@ def alpaca_close(name, t):
     if sym and alpaca("DELETE", "/v2/positions/" + sym.replace("/", "")) is not None:
         print("Alpaca position démo clôturée :", sym)
 
-# ── Bybit démo (long + short) ────────────────────────────
-def bybit(method, path, params=None):
-    """Appel signé V5. Renvoie 'result' si retCode == 0, sinon None."""
-    if not (BYBIT_KEY and BYBIT_SECRET): return None
-    assert BYBIT_BASE == "https://api-demo.bybit.com", "démo uniquement"
-    ts, rw = str(int(time.time() * 1000)), "5000"
-    if method == "GET":
-        payload = urllib.parse.urlencode(params or {}); url = BYBIT_BASE + path + ("?" + payload if payload else ""); data = None
-    else:
-        payload = json.dumps(params or {}); url = BYBIT_BASE + path; data = payload.encode()
-    sign = hmac.new(BYBIT_SECRET.encode(), (ts + BYBIT_KEY + rw + payload).encode(), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(url, data, {"X-BAPI-API-KEY": BYBIT_KEY, "X-BAPI-TIMESTAMP": ts,
-        "X-BAPI-SIGN": sign, "X-BAPI-RECV-WINDOW": rw, "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0"}, method=method)
+# ── Binance Futures testnet (long + short, argent fictif) ──
+def binance(method, path, params=None):
+    """Appel signé. Renvoie le JSON ou None en cas d'erreur (affiche le code Binance)."""
+    if not (BINANCE_KEY and BINANCE_SECRET): return None
+    assert BINANCE_BASE == "https://testnet.binancefuture.com", "testnet uniquement"
+    p = dict(params or {})
+    if path not in ("/fapi/v1/exchangeInfo", "/fapi/v1/ticker/price"):
+        p["timestamp"] = int(time.time() * 1000); p["recvWindow"] = 5000
+    q = urllib.parse.urlencode(p)
+    if path not in ("/fapi/v1/exchangeInfo", "/fapi/v1/ticker/price"):
+        q += "&signature=" + hmac.new(BINANCE_SECRET.encode(), q.encode(), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(BINANCE_BASE + path + ("?" + q if q else ""), None,
+        {"X-MBX-APIKEY": BINANCE_KEY, "User-Agent": "Mozilla/5.0"}, method=method)
     try:
-        j = json.load(urllib.request.urlopen(req, timeout=20))
+        return json.load(urllib.request.urlopen(req, timeout=20))
     except urllib.error.HTTPError as e:
-        print("Bybit erreur HTTP", e.code, e.read()[:200]); return None
+        print("Binance refus HTTP", e.code, e.read()[:250]); return None
     except Exception as e:
-        print("Bybit erreur:", e); return None
-    if j.get("retCode") != 0:
-        print("Bybit refus:", j.get("retCode"), j.get("retMsg")); return None
-    return j.get("result") or {}
+        print("Binance erreur:", e); return None
 
-def bybit_equity():
-    w = bybit("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
-    try: return float(w["list"][0]["totalEquity"])
+def binance_equity():
+    b = binance("GET", "/fapi/v2/balance")
+    try: return float([x for x in b if x["asset"] == "USDT"][0]["balance"])
     except Exception: return None
 
-def bybit_qty(sym, risk_usd, dist, price, equity):
-    """Taille = risque / distance du SL, plafonnée à 50 % de l'équité (levier 1x), arrondie au pas du contrat."""
-    ins = bybit("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": sym})
+def binance_info(sym):
+    d = binance("GET", "/fapi/v1/exchangeInfo")
     try:
-        f = ins["list"][0]["lotSizeFilter"]; step = float(f["qtyStep"]); mn = float(f["minOrderQty"])
+        s = [x for x in d["symbols"] if x["symbol"] == sym][0]
+        f = {x["filterType"]: x for x in s["filters"]}
+        return {"step": float(f["LOT_SIZE"]["stepSize"]), "min": float(f["LOT_SIZE"]["minQty"]),
+                "tick": float(f["PRICE_FILTER"]["tickSize"]), "notional": float(f.get("MIN_NOTIONAL", {}).get("notional", 0))}
     except Exception:
-        print("Bybit : contrat", sym, "introuvable sur le démo"); return None
-    qty = min(risk_usd / dist, equity * MAX_NOTIONAL_PCT / price)
-    qty = math.floor(qty / step + 1e-9) * step
-    if qty < mn: print("Bybit : quantité trop petite", qty, "<", mn); return None
-    return float(f"{qty:.8f}")
+        return None
 
-def bybit_last(sym):
-    t = bybit("GET", "/v5/market/tickers", {"category": "linear", "symbol": sym})
-    try: return float(t["list"][0]["lastPrice"])
+def binance_last(sym):
+    t = binance("GET", "/fapi/v1/ticker/price", {"symbol": sym})
+    try: return float(t["price"])
     except Exception: return None
 
-def bybit_open(name, r):
-    """Ordre au marché démo, long ou short, avec stop loss posé côté Bybit (protège même si le bot est hors ligne)."""
-    sym = BYBIT_ASSETS.get(name)
-    if DRY or not BYBIT_ORDERS or not sym or r["signal"] not in ("LONG READY", "SHORT READY"): return None
+def _round_step(x, step):
+    return float(f"{math.floor(x / step + 1e-9) * step:.8f}")
+
+def binance_qty(info, risk_usd, dist, price, equity):
+    """Taille = risque / distance du SL, plafonnée à 50 % de l'équité (levier 1x), arrondie au pas du contrat."""
+    qty = _round_step(min(risk_usd / dist, equity * MAX_NOTIONAL_PCT / price), info["step"])
+    if qty < info["min"] or qty * price < info["notional"]:
+        print("Binance : quantité trop petite", qty); return None
+    return qty
+
+def binance_stop(sym, side, stop, info):
+    """Stop loss posé côté Binance (ferme toute la position). Essaie l'ancien type d'ordre puis le nouveau (algo)."""
+    sp = f"{round(stop / info['tick']) * info['tick']:.8f}".rstrip("0").rstrip(".")
+    o = binance("POST", "/fapi/v1/order", {"symbol": sym, "side": side, "type": "STOP_MARKET",
+        "stopPrice": sp, "closePosition": "true", "workingType": "MARK_PRICE"})
+    if o: return o
+    return binance("POST", "/fapi/v1/algoOrder", {"algoType": "CONDITIONAL", "symbol": sym, "side": side,
+        "type": "STOP_MARKET", "triggerPrice": sp, "closePosition": "true", "workingType": "MARK_PRICE"})
+
+def binance_open(name, r):
+    """Ordre au marché sur le testnet, long ou short, puis stop loss côté Binance."""
+    sym = BINANCE_ASSETS.get(name)
+    if DRY or not BINANCE_ORDERS or not sym or r["signal"] not in ("LONG READY", "SHORT READY"): return None
     long = r["signal"] == "LONG READY"
     dist = abs(r["entry"] - r["sl"])
     if dist <= 0: return None
-    last = bybit_last(sym); eq = bybit_equity()
-    if not last or not eq: print("Bybit : prix ou solde illisible, aucun ordre"); return None
-    sl = r["sl"] + (last - r["price"])    # recale le stop sur le prix Bybit (écart Yahoo / Bybit, surtout l'or)
-    if (long and sl >= last) or (not long and sl <= last): print("Bybit : stop incohérent, aucun ordre"); return None
-    qty = bybit_qty(sym, VIRTUAL_CAPITAL * RISK_PCT, dist, last, eq)
+    last = binance_last(sym); eq = binance_equity(); info = binance_info(sym)
+    if not last or not eq or not info: print("Binance : prix, solde ou contrat illisible, aucun ordre"); return None
+    sl = r["sl"] + (last - r["price"])    # recale le stop sur le prix Binance (écart Yahoo / Binance)
+    if (long and sl >= last) or (not long and sl <= last): print("Binance : stop incohérent, aucun ordre"); return None
+    qty = binance_qty(info, VIRTUAL_CAPITAL * RISK_PCT, dist, last, eq)
     if not qty: return None
-    dec = 2 if last > 50 else 5
-    o = bybit("POST", "/v5/order/create", {"category": "linear", "symbol": sym, "side": "Buy" if long else "Sell",
-        "orderType": "Market", "qty": str(qty), "stopLoss": f"{sl:.{dec}f}", "slTriggerBy": "LastPrice",
-        "positionIdx": 0, "orderLinkId": f"icc-{sym}-{int(time.time())}"})
-    if o: print("Bybit ordre démo envoyé :", o.get("orderId"), "Buy" if long else "Sell", qty, sym)
-    return {"qty": qty, "side": "Buy" if long else "Sell", "order": o.get("orderId")} if o else None
+    side = "BUY" if long else "SELL"
+    o = binance("POST", "/fapi/v1/order", {"symbol": sym, "side": side, "type": "MARKET", "quantity": qty})
+    if not o: return None
+    print("Binance ordre test envoyé :", o.get("orderId"), side, qty, sym)
+    st = binance_stop(sym, "SELL" if long else "BUY", sl, info)
+    if not st: print("Binance : STOP NON POSÉ, je ferme la position par sécurité"); binance_close(name, {"binance": True}, force=True)
+    return {"qty": qty, "side": "Buy" if long else "Sell", "order": o.get("orderId")} if st else None
 
-def bybit_close(name, t):
-    """Clôture la position démo (ordre inverse reduceOnly, jamais d'ouverture par erreur)."""
-    sym = BYBIT_ASSETS.get(name)
-    if DRY or not BYBIT_ORDERS or not t.get("bybit") or not sym: return
-    p = bybit("GET", "/v5/position/list", {"category": "linear", "symbol": sym})
-    for pos in (p or {}).get("list", []):
-        size = float(pos.get("size") or 0)
-        if size > 0:
-            side = "Sell" if pos["side"] == "Buy" else "Buy"
-            o = bybit("POST", "/v5/order/create", {"category": "linear", "symbol": sym, "side": side,
-                "orderType": "Market", "qty": pos["size"], "reduceOnly": True, "positionIdx": 0})
-            if o: print("Bybit position démo clôturée :", sym, pos["size"])
+def binance_close(name, t, force=False):
+    """Clôture la position test (ordre inverse reduceOnly) et annule les stops restants."""
+    sym = BINANCE_ASSETS.get(name)
+    if DRY or not (BINANCE_ORDERS or force) or not t.get("binance") or not sym: return
+    for pos in binance("GET", "/fapi/v2/positionRisk", {"symbol": sym}) or []:
+        amt = float(pos.get("positionAmt") or 0)
+        if amt != 0:
+            o = binance("POST", "/fapi/v1/order", {"symbol": sym, "side": "SELL" if amt > 0 else "BUY",
+                "type": "MARKET", "quantity": abs(amt), "reduceOnly": "true"})
+            if o: print("Binance position clôturée :", sym, amt)
+    binance("DELETE", "/fapi/v1/allOpenOrders", {"symbol": sym})
+    binance("DELETE", "/fapi/v1/algoOpenOrders", {"symbol": sym})
 
-def bybit_selftest(order=False):
-    """--bybit-check : lit solde et contrats. --bybit-test-order : ouvre puis ferme tout de suite un mini trade démo."""
-    assert BYBIT_KEY and BYBIT_SECRET, "clés Bybit absentes"
-    eq = bybit_equity(); print("Équité démo :", eq); assert eq is not None, "connexion refusée"
-    for sym in BYBIT_ASSETS.values():
-        last = bybit_last(sym); print(sym, "prix", last)
-        ins = bybit("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": sym})
-        print(sym, "contrat", "OK" if ins and ins.get("list") else "ABSENT")
+def binance_selftest(order=False):
+    """--binance-check : lit solde et contrats. --binance-test-order : ouvre puis ferme tout de suite un mini trade test."""
+    assert BINANCE_KEY and BINANCE_SECRET, "clés Binance absentes"
+    eq = binance_equity(); print("Solde test (USDT) :", eq); assert eq is not None, "connexion refusée"
+    for sym in BINANCE_ASSETS.values():
+        print(sym, "prix", binance_last(sym), "contrat", "OK" if binance_info(sym) else "ABSENT")
     if not order: return
-    sym = "BTCUSDT"; last = bybit_last(sym)
-    for side, sl in (("Buy", last * 0.97), ("Sell", last * 1.03)):
-        o = bybit("POST", "/v5/order/create", {"category": "linear", "symbol": sym, "side": side, "orderType": "Market",
-            "qty": "0.002", "stopLoss": f"{sl:.2f}", "positionIdx": 0, "orderLinkId": f"icc-test-{side}-{int(time.time())}"})
+    sym = "BTCUSDT"; info = binance_info(sym); last = binance_last(sym)
+    qty = _round_step(60 / last + info["step"], info["step"])
+    for side in ("BUY", "SELL"):
+        o = binance("POST", "/fapi/v1/order", {"symbol": sym, "side": side, "type": "MARKET", "quantity": qty})
         assert o, "ordre refusé"; print("Test", side, "ouvert", o.get("orderId")); time.sleep(2)
-        p = bybit("GET", "/v5/position/list", {"category": "linear", "symbol": sym})
-        for pos in (p or {}).get("list", []):
-            if float(pos.get("size") or 0) > 0:
-                c = bybit("POST", "/v5/order/create", {"category": "linear", "symbol": sym,
-                    "side": "Sell" if pos["side"] == "Buy" else "Buy", "orderType": "Market", "qty": pos["size"],
-                    "reduceOnly": True, "positionIdx": 0})
-                assert c, "clôture refusée"; print("Test", side, "clôturé")
+        st = binance_stop(sym, "SELL" if side == "BUY" else "BUY", last * (0.97 if side == "BUY" else 1.03), info)
+        print("Test stop loss posé :", bool(st))
+        binance_close("BTC/USD", {"binance": True}, force=True)
+        pos = [float(p["positionAmt"]) for p in binance("GET", "/fapi/v2/positionRisk", {"symbol": sym}) or []]
+        assert all(a == 0 for a in pos), "position encore ouverte"; print("Test", side, "clôturé")
         time.sleep(1)
 
 # ── notification ─────────────────────────────────────────
@@ -392,16 +402,16 @@ def main():
             p = r["price"]; long = t["dir"] == "LONG"
             hit = lambda lvl, up: (p >= lvl) if up else (p <= lvl)
             if hit(t["sl"], not long) :
-                notify(f"SORTIE {name}", f"Stop loss touché ({fmt(t['sl'])}). Trade clôturé.", "high"); alpaca_close(name, t); bybit_close(name, t); trades.pop(name)
+                notify(f"SORTIE {name}", f"Stop loss touché ({fmt(t['sl'])}). Trade clôturé.", "high"); alpaca_close(name, t); binance_close(name, t); trades.pop(name)
             elif t.get("tp1_done") and hit(t["entry"], not long):
-                notify(f"SORTIE {name}", "Le prix est revenu à l'entrée après TP1 : trade clôturé à zéro (break-even).", "high"); alpaca_close(name, t); bybit_close(name, t); trades.pop(name)
+                notify(f"SORTIE {name}", "Le prix est revenu à l'entrée après TP1 : trade clôturé à zéro (break-even).", "high"); alpaca_close(name, t); binance_close(name, t); trades.pop(name)
             elif hit(t["tp3"], long):
-                notify(f"SORTIE {name}", f"TP3 atteint ({fmt(t['tp3'])}) : objectif final. Clôture tout le trade.", "high"); alpaca_close(name, t); bybit_close(name, t); trades.pop(name)
+                notify(f"SORTIE {name}", f"TP3 atteint ({fmt(t['tp3'])}) : objectif final. Clôture tout le trade.", "high"); alpaca_close(name, t); binance_close(name, t); trades.pop(name)
             elif not t.get("tp1_done") and hit(t["tp1"], long):
                 notify(f"TP1 {name}", f"TP1 atteint ({fmt(t['tp1'])}). Passe le SL à l'entrée ({fmt(t['entry'])}) et laisse courir jusqu'à TP3 ({fmt(t['tp3'])}).")
                 t["tp1_done"] = True
             elif r["signal"] == "INVALIDE" and r.get("choch"):
-                notify(f"SORTIE {name}", "CHoCH contre ta position : sors du marché.", "high"); alpaca_close(name, t); bybit_close(name, t); trades.pop(name)
+                notify(f"SORTIE {name}", "CHoCH contre ta position : sors du marché.", "high"); alpaca_close(name, t); binance_close(name, t); trades.pop(name)
             continue
         # entrées
         h_now = datetime.now(timezone.utc)
@@ -419,14 +429,14 @@ def main():
             if ao:
                 trades[name]["alpaca"] = True; trades[name]["qty"] = ao["qty"]
                 notify(f"ORDRE DÉMO {name}", f"Achat démo Alpaca (paper) de {ao['qty']} BTC envoyé. Sorties gérées par le bot.")
-            bo = bybit_open(name, r)
+            bo = binance_open(name, r)
             if bo:
-                trades[name]["bybit"] = True; trades[name]["bqty"] = bo["qty"]
-                notify(f"ORDRE DÉMO {name}", f"{'Achat' if bo['side']=='Buy' else 'Vente'} démo Bybit de {bo['qty']} envoyé, stop loss posé. Sorties gérées par le bot.")
+                trades[name]["binance"] = True; trades[name]["bqty"] = bo["qty"]
+                notify(f"ORDRE DÉMO {name}", f"{'Achat' if bo['side']=='Buy' else 'Vente'} démo Binance de {bo['qty']} envoyé, stop loss posé. Sorties gérées par le bot.")
     if not DRY: json.dump(state, open(STATE_FILE, "w"), indent=1)
     if not DRY: write_dashboard(rows, trades)
 
 if __name__ == "__main__":
-    if "--bybit-check" in sys.argv: bybit_selftest()
-    elif "--bybit-test-order" in sys.argv: bybit_selftest(order=True)
+    if "--binance-check" in sys.argv: binance_selftest()
+    elif "--binance-test-order" in sys.argv: binance_selftest(order=True)
     else: main()
