@@ -1,3 +1,4 @@
+---
 name: ICC Bot
 on:
   schedule:
@@ -16,6 +17,8 @@ jobs:
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
       - run: |
           git config user.name icc-bot; git config user.email icc-bot@users.noreply.github.com
           git pull --rebase || true
