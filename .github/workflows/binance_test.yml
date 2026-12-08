@@ -1,0 +1,20 @@
+name: Binance demo test
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = lecture seule ; order = mini ordres démo (achat puis vente, fermés aussitôt)"
+        default: check
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Test Binance démo
+        env:
+          BINANCE_KEY: ${{ secrets.BINANCE_KEY }}
+          BINANCE_SECRET: ${{ secrets.BINANCE_SECRET }}
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "order" ]; then python icc_bot.py --binance-test-order; else python icc_bot.py --binance-check; fi
