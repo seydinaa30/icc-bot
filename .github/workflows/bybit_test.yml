@@ -1,5 +1,8 @@
 name: Bybit demo test
 on:
+  push:
+    branches: [bybit-demo]
+    paths: [".github/workflows/bybit_test.yml"]
   workflow_dispatch:
     inputs:
       mode:
