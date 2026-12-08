@@ -26,11 +26,13 @@ jobs:
           print("compte:", s, (acc.get("account_number", "?")[:2] + "***") if isinstance(acc, dict) else acc)
           assert isinstance(acc, dict) and acc.get("account_number", "").startswith("PA"), "pas un compte paper, arret"
           print("statut:", acc.get("status"), "cash:", acc.get("cash"))
-          s, o = call("POST", "/v2/orders", {"symbol": "BTC/USD", "qty": "0.0001", "side": "buy", "type": "market", "time_in_force": "gtc"})
+          s, o = call("POST", "/v2/orders", {"symbol": "BTC/USD", "notional": "15", "side": "buy", "type": "market", "time_in_force": "gtc"})
           print("achat:", s, o if s >= 300 else o.get("status"))
+          assert s < 300, "achat refuse"
           time.sleep(8)
           s, p = call("GET", "/v2/positions/BTCUSD")
           print("position:", s, p if s >= 300 else p.get("qty"))
           s, c = call("DELETE", "/v2/positions/BTCUSD")
           print("cloture:", s, c if s >= 300 else "ok")
+          assert s < 300, "test echoue"
           PY
